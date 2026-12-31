@@ -10,6 +10,7 @@ import apsw
 from fastapi import Depends, FastAPI, Header, HTTPException, Path as RoutePath, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .holds import HoldResponse, HoldStore, UnavailableNumber, UnknownNumber
@@ -87,6 +88,10 @@ def create_app(database: Path | None = None):
             raise HTTPException(404, "Unknown inventory number") from error
         except UnavailableNumber as error:
             raise HTTPException(409, "Number is no longer available") from error
+
+    frontend = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+    if (frontend / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=frontend, html=True), name="frontend")
 
     return app
 

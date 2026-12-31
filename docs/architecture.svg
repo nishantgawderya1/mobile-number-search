@@ -6,7 +6,7 @@
 <text x="38" y="54" font-size="30" font-weight="700">Mobile number search architecture</text>
 <rect x="335" y="84" width="380" height="83" rx="14" fill="#14253d"/>
 <text x="525" y="117" text-anchor="middle" fill="white" font-size="22" font-weight="700">React · TypeScript · Vite</text>
-<text x="525" y="143" text-anchor="middle" fill="#dbe8fb" font-size="16">Planned UI · Swagger available for backend demo</text>
+<text x="525" y="143" text-anchor="middle" fill="#dbe8fb" font-size="16">Pattern filters, search results and hold countdown</text>
 <rect x="30" y="205" width="990" height="388" rx="18" fill="#e8eef8" stroke="#a5b7d1"/>
 <text x="54" y="236" font-size="16" font-weight="700">LINUX VM · PERSISTENT SSD</text>
 <g fill="white" stroke="#a5b7d1">

@@ -1,21 +1,29 @@
 # Mobile Number Pattern Search Engine
 
-FastAPI backend for searching an inventory of 10–12-digit numbers and holding one for five minutes. The local demo uses synthetic inventory and includes interactive API documentation.
+One-page React application for searching an inventory of 10–12-digit numbers and holding a match for five minutes. FastAPI serves the search API and the compiled React UI from the same origin. The demo uses synthetic inventory.
 
 ![Architecture showing FastAPI search and hold flows, bitmap indexes, and SQLite](docs/architecture.svg)
 
 ## Run the demo
 
-Use Python 3.13 and run these commands from the repository root in PowerShell.
+Use Python 3.13 and Node.js 24. Run these commands from the repository root in PowerShell.
 
 ```powershell
 python -m venv .venv
 .venv/Scripts/python -m pip install -r backend/requirements.txt
+npm --prefix frontend ci
+npm --prefix frontend run build
 .venv/Scripts/python -m backend.catalog --synthetic 100000 --db data/demo.sqlite
 .venv/Scripts/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8025
 ```
 
-On macOS or Linux, use `.venv/bin/python`. After the catalog is built, reuse it on later runs. Set `MOBILE_SEARCH_DB` to use a different catalog. Open [Swagger UI](http://127.0.0.1:8025/docs) or check [inventory size](http://127.0.0.1:8025/health).
+On macOS or Linux, use `.venv/bin/python`. After the catalog is built, reuse it on later runs. Set `MOBILE_SEARCH_DB` to use a different catalog. Open [Number Search](http://127.0.0.1:8025/) or [Swagger UI](http://127.0.0.1:8025/docs).
+
+In the browser, choose a sample pattern or enter your own. Add alternatives, apply a range and availability filter, and use the sort menu to compare matching numbers. Select **Hold** to remove a number from fresh search results and see the countdown in **Your holds**.
+
+For development, keep FastAPI running and run `npm --prefix frontend run dev` in a second terminal. Vite proxies API requests to port 8025. Set `SEARCH_API_URL` when using a different API address.
+
+### Try the API directly
 
 1. Run `POST /search` with `{"patterns":["XXXXX00000"],"limit":10}`. An empty request object browses available inventory.
 2. Call `POST /sessions` and paste the returned token into **Authorize** in Swagger.
@@ -42,7 +50,7 @@ CSV imports take a `number,available` header and a status of `0` or `1`. Numbers
 - **FastAPI + APSW + SQLite WAL.** The API uses eight reusable reader connections and one dedicated writer connection per process. SQLite allows concurrent read snapshots and serializes the short hold writes. A guarded transaction checks eligibility and commits before returning success. Expired holds are reusable without cleanup. One row per inventory ID keeps expired records bounded by inventory size.
 - **PyRoaring.** The importer stores up to 120 digit-position bitmaps with the catalog, along with length, status and repeat-run bitmaps. Search intersects the sets for each pattern, unions alternatives and bounds the ordered IDs with the numeric B-tree. It checks live holds by primary key and stops after one page plus one visible result. Precomputed groups cover availability and pattern sorting.
 - **Stable inventory.** Build a new catalog offline. The bitmap snapshot and inventory rows share a database and IDs. Keep the same catalog file while serving traffic. Live inventory replacement and hold migration are outside this backend slice.
-- **Deployment.** The hosted design is one Linux VM with a persistent local SSD. The demo sessions are anonymous bearer credentials used to distinguish clients and replay requests. Add authenticated access and quotas before exposing real inventory or reservations. The React page and public deployment are later phases.
+- **Deployment.** The hosted design is one Linux VM with a persistent local SSD. The demo sessions are anonymous bearer credentials used to distinguish clients and replay requests. Add authenticated access and quotas before exposing real inventory or reservations. Public deployment is pending.
 
 ## Tests and load check
 
@@ -58,4 +66,18 @@ In a second terminal with k6 installed, run `k6 run benchmarks/mixed_load.js`. T
 
 The tests compare search pages against a reference matcher, verify index use for range and candidate lookups, and race two sessions against the same ID. They also verify that the winning hold persists across an app restart and expires at the expected time.
 
+### Browser tests
+
+Run from the repository root after installing frontend and Python dependencies.
+
+```powershell
+cd frontend
+npx playwright install chromium
+$env:E2E_PYTHON = (Resolve-Path ../.venv/Scripts/python.exe).Path
+npm run test:e2e
+```
+
+The browser suite creates a temporary SQLite catalog, serves the production UI in FastAPI, and covers filtering, validation, sorting, pagination, the two-session hold race, retry after a lost response, countdown and mobile accessibility. Set `E2E_BROWSER=chrome` to use a local Chrome installation.
+
 See the [benchmark report](docs/benchmark.md) for measured local throughput, latency, and test limits.
+See the [interview walkthrough](docs/interview-demo.md) for a three-minute product demo and a STAR answer.

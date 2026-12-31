@@ -10,3 +10,6 @@ __pycache__/
 *.db-*
 *.sqlite*
 /data/
+/frontend/test-results/
+/frontend/playwright-report/
+/.impeccable/shots/
