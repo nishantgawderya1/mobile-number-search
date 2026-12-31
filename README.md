@@ -1,55 +1,61 @@
 # Mobile Number Pattern Search Engine
 
-One-page inventory search for ten-digit mobile numbers. Find numbers by fixed digits and wildcards, filter and sort the results, then select a number to hold it for five minutes.
+FastAPI backend for searching an inventory of 10–12-digit numbers and holding one for five minutes. The local demo uses synthetic inventory and includes interactive API documentation.
 
-![Architecture showing the React app, FastAPI search and hold flows, bitmap index, and SQLite](docs/architecture.svg)
+![Architecture showing FastAPI search and hold flows, bitmap indexes, and SQLite](docs/architecture.svg)
 
-## Stack
+## Run the demo
 
-| Layer | Choice |
+Use Python 3.13 and run these commands from the repository root in PowerShell.
+
+```powershell
+python -m venv .venv
+.venv/Scripts/python -m pip install -r backend/requirements.txt
+.venv/Scripts/python -m backend.catalog --synthetic 100000 --db data/demo.sqlite
+.venv/Scripts/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8025
+```
+
+On macOS or Linux, use `.venv/bin/python`. After the catalog is built, reuse it on later runs. Set `MOBILE_SEARCH_DB` to use a different catalog. Open [Swagger UI](http://127.0.0.1:8025/docs) or check [inventory size](http://127.0.0.1:8025/health).
+
+1. Run `POST /search` with `{"patterns":["XXXXX00000"],"limit":10}`. An empty request object browses available inventory.
+2. Call `POST /sessions` and paste the returned token into **Authorize** in Swagger.
+3. Copy a result's ID into `POST /numbers/{id}/hold` and supply an `Idempotency-Key` such as `demo-1`. The response includes the server's UTC expiry.
+4. Repeat the search to see the held result disappear. Use the same token and key to retry the original hold, or use a new session to see the same ID return HTTP 409.
+
+## Search behavior
+
+| Input | Behavior |
 | --- | --- |
-| Frontend | React, TypeScript, Vite |
-| API | Python, FastAPI |
-| Search index | PyRoaring digit-position bitmaps and SQLite B-tree indexes |
-| Persistence | SQLite in WAL mode |
-| Hosting | One Linux VM with persistent SSD storage |
-| Load testing | k6 |
+| 10 characters in `auto` scope (default) | Match the rightmost ten digits. This lets users search a national number without knowing whether the inventory includes a country code. |
+| 11 or 12 characters in `auto` scope | Match every position of a stored number with exactly that length. The brief's `X9X9X9X9X9X` is a valid 11-digit query. |
+| `full` scope | Every pattern matches only stored numbers of that exact length. |
+| Multiple patterns | Match any pattern, deduplicate, then apply inclusive range and inventory status filters. `X` or `x` matches exactly one digit. |
+| Number range | Compare numeric values of the full stored numbers. Leading zeros remain visible and are preserved for pattern matching. |
+| Availability | Filter by the inventory's base status. Every result page hides active holds, including when the caller requests all statuses. |
+| Sorting | Number ascending or descending, available first, or longest consecutive repeated-digit run first. Numeric value and length break ties in group sorts. |
+| Pagination | Send the returned `next_cursor` with the same criteria. Each page reads current holds, so expired holds may reappear when the search is restarted. |
 
-## Search
+CSV imports take a `number,available` header and a status of `0` or `1`. Numbers are ASCII digits with an optional leading `+`. Use `--default-country-code 91` to turn bare 10-digit values into 12-digit inventory identities when the supplier confirms the calling code. A one-digit calling code is also supported. Conflicting and duplicate canonical entries fail the import. Without a configured code, inventory identity is the full stored string. The importer cannot safely infer that two representations refer to the same physical number. The rightmost-ten rule is a search convention for this dataset.
 
-1. Accept one or more ten-character patterns containing ASCII digits and `X`. Normalize lowercase `x`, preserve leading zeros, and validate inclusive range bounds.
-2. Use indexed ranges for prefix-only queries. For arbitrary positions, intersect one bitmap per fixed digit. Union and deduplicate alternative patterns, then apply number range and inventory status filters. Browse the ordered inventory index for an all-wildcard search.
-3. Check current holds in SQLite within the page's read snapshot. Continue through candidates until the page is full or the matches are exhausted.
-4. Return a cursor tied to the filters and sort order, with the last sort value and a unique number tie-breaker. Use an index-backed traversal or a bounded candidate strategy for each supported sort and benchmark both broad and narrow queries.
+## Architecture and limits
 
-Build the 100 position/digit bitmaps from a versioned inventory import. Keep bitmap IDs aligned with the SQLite inventory and load only a matching version. SQLite owns current inventory status and holds.
+- **FastAPI + APSW + SQLite WAL.** The API uses eight reusable reader connections and one dedicated writer connection per process. SQLite allows concurrent read snapshots and serializes the short hold writes. A guarded transaction checks eligibility and commits before returning success. Expired holds are reusable without cleanup. One row per inventory ID keeps expired records bounded by inventory size.
+- **PyRoaring.** The importer stores up to 120 digit-position bitmaps with the catalog, along with length, status and repeat-run bitmaps. Search intersects the sets for each pattern, unions alternatives and bounds the ordered IDs with the numeric B-tree. It checks live holds by primary key and stops after one page plus one visible result. Precomputed groups cover availability and pattern sorting.
+- **Stable inventory.** Build a new catalog offline. The bitmap snapshot and inventory rows share a database and IDs. Keep the same catalog file while serving traffic. Live inventory replacement and hold migration are outside this backend slice.
+- **Deployment.** The hosted design is one Linux VM with a persistent local SSD. The demo sessions are anonymous bearer credentials used to distinguish clients and replay requests. Add authenticated access and quotas before exposing real inventory or reservations. The React page and public deployment are later phases.
 
-## Five-minute holds
+## Tests and load check
 
-- A selection sends a write request with a retry key. In a short SQLite transaction, verify eligibility and create or replace an expired hold. The number is unique in the holds table. Return success and the original server expiry after commit, including for a retry of the same successful request within the hold window.
-- Concurrent selections for the same number produce one winner. A competing request receives HTTP 409 and refreshes the affected result. Treat database contention as a retryable service error.
-- A fresh search hides any hold with an expiry later than the server's current time. The countdown displays the expiry returned by the API. A hold becomes eligible again at expiry without waiting for cleanup. An already loaded page may be stale, so selection always rechecks eligibility.
+```powershell
+.venv/Scripts/python -m pip install -r backend/requirements-dev.txt
+.venv/Scripts/python -m pytest -q
+.venv/Scripts/python -m backend.catalog --synthetic 9000000 --db data/full-demo.sqlite
+$env:MOBILE_SEARCH_DB = (Resolve-Path data/full-demo.sqlite).Path
+.venv/Scripts/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8025 --no-access-log
+```
 
-## Proposed product defaults
+In a second terminal with k6 installed, run `k6 run benchmarks/mixed_load.js`. The driver schedules 100 searches/s and 60 hold attempts/s on distinct eligible IDs. The success checks distinguish completed operations from conflicts and errors. For repeat runs within five minutes, pass a disjoint `-e HOLD_OFFSET=100000` (a multiple of 20) or wait for expiry. Use `-e BASE_URL=http://127.0.0.1:8026` if the API is running on port 8026.
 
-- The brief's `X9X9X9X9X9X` has 11 characters. Use ten digits and `X9X9X9X9X9` pending confirmation.
-- Alternative patterns use OR. Range and status filters apply to the combined results.
-- Default to available inventory. Hide active holds under every status filter.
-- Support number order and availability-first order. Confirm the meaning of pattern ranking before implementing it.
+The tests compare search pages against a reference matcher, verify index use for range and candidate lookups, and race two sessions against the same ID. They also verify that the winning hold persists across an app restart and expires at the expected time.
 
-## Verification targets
-
-- Seed nine million synthetic inventory records. Sustain 100 searches/s alongside 60 hold attempts/s and report successful holds separately from conflicts.
-- Measure p95/p99 latency, errors, dropped iterations, and SQLite contention on the intended host. Include broad inputs, skewed digit distributions, and later pages.
-- Verify a single winner under contention, expiry across restart, retry behavior, and indexed results against a reference matcher.
-
-## Planned layout
-
-| Path | Purpose |
-| --- | --- |
-| `frontend/` | React page with pattern rows, filters, results, and hold countdown |
-| `backend/` | FastAPI, search, SQLite migrations, and holds |
-| `benchmarks/` | Synthetic data generation and k6 workloads |
-| `docs/` | Architecture diagram |
-
-This repository contains the design scaffold. The application, deployment, and performance measurements are pending.
+See the [benchmark report](docs/benchmark.md) for measured local throughput, latency, and test limits.
