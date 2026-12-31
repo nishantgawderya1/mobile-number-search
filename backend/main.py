@@ -2,7 +2,7 @@
 
 import os
 import secrets
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
-from .holds import HoldResponse, UnavailableNumber, UnknownNumber, hold_number
+from .holds import HoldResponse, HoldStore, UnavailableNumber, UnknownNumber
 from .search import InvalidCursor, SearchIndex, SearchPage, SearchRequest
 
 security = HTTPBearer()
@@ -37,8 +37,12 @@ def create_app(database: Path | None = None):
     async def lifespan(app: FastAPI):
         if not path.is_file():
             raise RuntimeError(f"Inventory is missing at {path}. Run python -m backend.catalog first.")
-        app.state.index = SearchIndex(path)
-        yield
+        with ExitStack() as cleanup:
+            app.state.index = SearchIndex(path)
+            cleanup.callback(app.state.index.close)
+            app.state.holds = HoldStore(path)
+            cleanup.callback(app.state.holds.close)
+            yield
 
     app = FastAPI(title="Mobile Number Search", version="1.0.0", lifespan=lifespan)
 
@@ -78,7 +82,7 @@ def create_app(database: Path | None = None):
         )],
     ) -> HoldResponse:
         try:
-            return hold_number(path, number_id, token, request_key)
+            return app.state.holds.hold(number_id, token, request_key)
         except UnknownNumber as error:
             raise HTTPException(404, "Unknown inventory number") from error
         except UnavailableNumber as error:

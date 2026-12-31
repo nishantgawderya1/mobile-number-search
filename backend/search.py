@@ -7,6 +7,7 @@ import json
 import time
 from itertools import islice
 from pathlib import Path
+from queue import Empty, LifoQueue
 from typing import Annotated, Literal
 
 import apsw
@@ -134,6 +135,17 @@ class SearchIndex:
             self.last_id = connection.execute("SELECT MAX(id) FROM inventory").get
         finally:
             connection.close()
+        self.readers = LifoQueue()
+        try:
+            for _ in range(8):
+                self.readers.put(connect(self.database))
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        while not self.readers.empty():
+            self.readers.get_nowait().close()
 
     def bitmap(self, key):
         return self.bitmaps.get(key, EMPTY)
@@ -174,7 +186,10 @@ class SearchIndex:
         )
         descending = query.sort == "number_desc"
         results = []
-        connection = connect(self.database)
+        try:
+            connection = self.readers.get(timeout=1)
+        except Empty as error:
+            raise apsw.BusyError("Search connection pool is busy") from error
         try:
             with connection:
                 low, high = self.bounds(connection, query)
@@ -207,7 +222,7 @@ class SearchIndex:
                         results.append(Match(id=row[0], number=row[1], available=bool(row[2])))
                         last_group = group_index
         finally:
-            connection.close()
+            self.readers.put_nowait(connection)
         return SearchPage(results=results, next_cursor=None)
 
     def bounds(self, connection, query):
