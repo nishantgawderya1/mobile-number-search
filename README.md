@@ -2,7 +2,9 @@
 
 One-page React application for searching an inventory of 10–12-digit numbers and holding a match for five minutes. FastAPI serves the search API and the compiled React UI from the same origin. The demo uses synthetic inventory.
 
-![Architecture showing FastAPI search and hold flows, bitmap indexes, and SQLite](docs/architecture.svg)
+[Live demo](https://mobile-number-search.vercel.app/) · [Hosted inventory health](https://mobile-number-search.vercel.app/health)
+
+![Hosted architecture showing FastAPI, bitmap search, and durable holds in Turso](docs/architecture.svg)
 
 ## Run the demo
 
@@ -50,7 +52,7 @@ CSV imports take a `number,available` header and a status of `0` or `1`. Numbers
 - **FastAPI + APSW + SQLite WAL.** The API uses eight reusable reader connections and one dedicated writer connection per process. SQLite allows concurrent read snapshots and serializes the short hold writes. A guarded transaction checks eligibility and commits before returning success. Expired holds are reusable without cleanup. One row per inventory ID keeps expired records bounded by inventory size.
 - **PyRoaring.** The importer stores up to 120 digit-position bitmaps with the catalog, along with length, status and repeat-run bitmaps. Search intersects the sets for each pattern, unions alternatives and bounds the ordered IDs with the numeric B-tree. It checks live holds by primary key and stops after one page plus one visible result. Precomputed groups cover availability and pattern sorting.
 - **Stable inventory.** Build a new catalog offline. The bitmap snapshot and inventory rows share a database and IDs. Keep the same catalog file while serving traffic. Live inventory replacement and hold migration are outside this backend slice.
-- **Deployment.** The hosted design is one Linux VM with a persistent local SSD. The demo sessions are anonymous bearer credentials used to distinguish clients and replay requests. Add authenticated access and quotas before exposing real inventory or reservations. Public deployment is pending.
+- **Deployment.** The cloud configuration runs FastAPI and React on Vercel with durable Turso storage in Mumbai. Local development still uses SQLite. The demo sessions are anonymous bearer credentials used to distinguish clients and replay requests. See the [deployment notes](docs/turso-vercel.md).
 
 ## Tests and load check
 
