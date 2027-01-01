@@ -12,7 +12,7 @@ export type Criteria = {
   limit: number;
 };
 export type Match = { id: number; number: string; available: boolean };
-export type SearchPage = { results: Match[]; next_cursor: string | null };
+export type SearchPage = { results: Match[]; next_cursor: string | null; total_results: number | null };
 export type Hold = { id: number; number: string; expires_at: string };
 
 export class ApiError extends Error {
@@ -34,7 +34,7 @@ async function request<T>(path: string, options: RequestInit): Promise<T> {
 export function search(criteria: Criteria, cursor: string | null, signal: AbortSignal) {
   return request<SearchPage>("/search", {
     method: "POST", signal, headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...criteria, cursor }),
+    body: JSON.stringify({ ...criteria, cursor, include_total: true }),
   });
 }
 

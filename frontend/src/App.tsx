@@ -75,6 +75,7 @@ export function App() {
   const current = view?.query === query ? view : null;
   const page = current?.page;
   const loading = !current;
+  const total = page?.total_results;
 
   function nextPage() {
     if (!page?.next_cursor) return;
@@ -140,7 +141,8 @@ export function App() {
               <div>
                 <h2 id="results-title" tabIndex={-1}>Search results</h2>
                 <p className="hint results-count" role="status">
-                  {loading ? "Searching…" : page ? `${page.results.length} ${page.results.length === 1 ? "number" : "numbers"} on this page` : "Results unavailable"}
+                  {loading ? "Searching…" : total != null ? `${total.toLocaleString()} ${total === 1 ? "result" : "results"} found`
+                    : page ? `${page.results.length} ${page.results.length === 1 ? "number" : "numbers"} on this page` : "Results unavailable"}
                   {current?.elapsedMs !== undefined && (
                     <> <span aria-hidden="true">·</span>{" "}
                       <span className="search-timing">Returned in {current.elapsedMs < 1 ? "<1" : Math.round(current.elapsedMs)} ms</span>

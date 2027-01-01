@@ -21,7 +21,7 @@ npm --prefix frontend run build
 
 On macOS or Linux, use `.venv/bin/python`. After the catalog is built, reuse it on later runs. Set `MOBILE_SEARCH_DB` to use a different catalog. Open [Number Search](http://127.0.0.1:8025/) or [Swagger UI](http://127.0.0.1:8025/docs).
 
-In the browser, choose a sample pattern or enter your own. Add alternatives, apply a range and availability filter, and use the sort menu to compare matching numbers. Select **Hold** to remove a number from fresh search results and see the countdown in **Your holds**.
+In the browser, choose a sample pattern or enter your own. Add alternatives, apply a range and availability filter, and use the sort menu to compare matching numbers. The results header shows the total number of matching numbers across pages and the time the browser took to receive the response. Select **Hold** to remove a number from fresh search results and see the countdown in **Your holds**.
 
 For development, keep FastAPI running and run `npm --prefix frontend run dev` in a second terminal. Vite proxies API requests to port 8025. Set `SEARCH_API_URL` when using a different API address.
 
@@ -44,6 +44,7 @@ For development, keep FastAPI running and run `npm --prefix frontend run dev` in
 | Availability | Filter by the inventory's base status. Every result page hides active holds, including when the caller requests all statuses. |
 | Sorting | Number ascending or descending, available first, or longest consecutive repeated-digit run first. Numeric value and length break ties in group sorts. |
 | Pagination | Send the returned `next_cursor` with the same criteria. Each page reads current holds, so expired holds may reappear when the search is restarted. |
+| Total matches | Send `"include_total": true` to get `total_results` across all pages. It applies the search filters, counts overlapping patterns once, and excludes active holds. The bitmap index counts inventory candidates, and the expiry index restricts the hold adjustment to active records. |
 
 CSV imports take a `number,available` header and a status of `0` or `1`. Numbers are ASCII digits with an optional leading `+`. Use `--default-country-code 91` to turn bare 10-digit values into 12-digit inventory identities when the supplier confirms the calling code. A one-digit calling code is also supported. Conflicting and duplicate canonical entries fail the import. Without a configured code, inventory identity is the full stored string. The importer cannot safely infer that two representations refer to the same physical number. The rightmost-ten rule is a search convention for this dataset.
 

@@ -48,11 +48,12 @@ def fetch(api, **query):
     return response.json()
 
 
-def pages(api, **query):
+def pages(api, *, expected_total=None, **query):
     cursor = None
     results = []
     while True:
-        page = fetch(api, **query, cursor=cursor)
+        page = fetch(api, **query, cursor=cursor, include_total=expected_total is not None)
+        assert page["total_results"] == expected_total
         results.extend(item["number"] for item in page["results"])
         cursor = page["next_cursor"]
         if cursor is None:
@@ -88,7 +89,7 @@ def test_pages_match_reference(client, scope, ordering, availability):
     else:
         matched.sort(key=lambda item: number_key(item[0]), reverse=ordering == "number_desc")
     assert pages(client, patterns=patterns, scope=scope, availability=availability,
-                 minimum=low, maximum=high, sort=ordering, limit=2) == [
+                 minimum=low, maximum=high, sort=ordering, limit=2, expected_total=len(matched)) == [
         number for number, _ in matched
     ]
 
@@ -99,8 +100,8 @@ def test_pattern_lengths_and_empty_page(client):
         "9876500000", "919876500000"
     ]
     assert pages(client, patterns=["9876500000"], scope="full") == ["9876500000"]
-    assert pages(client, patterns=["0000000000"]) == []
-    assert pages(client, minimum="999999999999") == []
+    assert pages(client, patterns=["0000000000"], expected_total=0) == []
+    assert pages(client, minimum="999999999999", expected_total=0) == []
 
 
 @pytest.mark.parametrize("query", [
@@ -115,6 +116,7 @@ def test_invalid_queries(client, query):
 def test_cursor_cannot_be_reused_with_other_filters(client):
     first = fetch(client, limit=1)
     assert first["next_cursor"]
+    assert fetch(client, limit=1, cursor=first["next_cursor"], include_total=True)["total_results"] == 9
     assert client.post("/search", json={
         "cursor": first["next_cursor"], "sort": "number_desc"
     }).status_code == 422
@@ -137,7 +139,20 @@ def test_two_users_only_one_hold_and_expiry_survives_restart(database, monkeypat
     monkeypatch.setattr(holds, "now_ms", lambda: timestamp)
 
     with TestClient(create_app(database)) as first, TestClient(create_app(database)) as second:
-        target = fetch(first, patterns=["9876500000"], scope="full")["results"][0]
+        exact = {"patterns": ["9876500000"], "scope": "full", "include_total": True}
+        initial = fetch(first, **exact)
+        assert initial["total_results"] == 1
+        target = initial["results"][0]
+        totals = [
+            ({"availability": "available"}, 9, 8),
+            ({"availability": "all"}, 12, 11),
+            ({"availability": "unavailable"}, 3, 3),
+            ({"patterns": ["XXXXX00000", "98765XXXXX"], "minimum": "9876500000", "maximum": "919876500000"}, 4, 3),
+            ({"patterns": ["XXXXX00000", "98765XXXXX"], "minimum": "9876500000", "scope": "full"}, 2, 1),
+            ({"patterns": ["XXXXXXXXXXXX"], "scope": "full"}, 3, 3),
+        ]
+        for filters, before, _ in totals:
+            assert fetch(first, **filters, limit=1, include_total=True)["total_results"] == before
         url = f"/numbers/{target['id']}/hold"
         users = [hold_headers(first, "user-a"), hold_headers(second, "user-b")]
         gate = Barrier(2, timeout=5)
@@ -154,14 +169,21 @@ def test_two_users_only_one_hold_and_expiry_survives_restart(database, monkeypat
         winner = next(index for index, reply in enumerate(replies) if reply.status_code == 200)
         assert first.post(url, headers=users[winner]).json() == replies[winner].json()
         assert first.post(url, headers={}).status_code in (401, 403)
-        assert not fetch(second, patterns=["9876500000"], scope="full",
-                         availability="all")["results"]
+        assert fetch(second, **exact, availability="all") == {
+            "results": [], "next_cursor": None, "total_results": 0,
+        }
+        for filters, _, during in totals:
+            assert fetch(second, **filters, limit=1, include_total=True)["total_results"] == during
 
     with TestClient(create_app(database)) as restarted:
         timestamp += 299_999
         assert not fetch(restarted, patterns=["9876500000"], scope="full")["results"]
         timestamp += 1
-        assert fetch(restarted, patterns=["9876500000"], scope="full")["results"] == [target]
+        assert fetch(restarted, **exact) == {
+            "results": [target], "next_cursor": None, "total_results": 1,
+        }
+        for filters, before, _ in totals:
+            assert fetch(restarted, **filters, limit=1, include_total=True)["total_results"] == before
         retry = restarted.post(url, headers=users[1 - winner])
         assert retry.status_code == 200
         assert retry.json()["expires_at"] != replies[winner].json()["expires_at"]
@@ -178,5 +200,13 @@ def test_sqlite_queries_use_indexes(database):
             FROM inventory i LEFT JOIN holds h ON h.number_id = i.id AND h.expires_ms > ?
             WHERE i.id IN (?, ?) AND h.number_id IS NULL
         """, (0, 1, 2)).fetchall()
+        count_plan = connection.execute("""
+            EXPLAIN QUERY PLAN SELECT COUNT(*)
+            FROM holds AS h INDEXED BY holds_expiration
+            CROSS JOIN inventory AS i ON i.id = h.number_id
+            WHERE h.expires_ms > ? AND h.number_id BETWEEN ? AND ? AND i.number GLOB ?
+        """, (0, 1, 12, "*?????12345")).fetchall()
     assert any("SEARCH" in row[3] and "inventory_numeric" in row[3] for row in range_plan)
     assert sum("SEARCH" in row[3] and "PRIMARY KEY" in row[3] for row in page_plan) == 2
+    assert any("SEARCH" in row[3] and "holds_expiration" in row[3] for row in count_plan)
+    assert any("SEARCH i USING INTEGER PRIMARY KEY" in row[3] for row in count_plan)

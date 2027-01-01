@@ -17,7 +17,8 @@ from pyroaring import BitMap
 NUMBER = re.compile(r"[0-9]{10,12}")
 SCHEMA_VERSION = 1
 BATCH_SIZE = 8192
-SCHEMA = """
+HOLD_EXPIRATION_INDEX = "CREATE INDEX IF NOT EXISTS holds_expiration ON holds (expires_ms)"
+SCHEMA = f"""
 CREATE TABLE catalog (
     version INTEGER NOT NULL,
     generation TEXT NOT NULL
@@ -39,6 +40,7 @@ CREATE TABLE holds (
     request_key TEXT NOT NULL,
     expires_ms INTEGER NOT NULL
 );
+{HOLD_EXPIRATION_INDEX};
 """
 
 

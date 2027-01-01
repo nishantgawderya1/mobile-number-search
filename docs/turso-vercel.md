@@ -14,7 +14,8 @@ A new function instance opens the catalog metadata first and decodes bitmaps on 
 2. Take a consistent SQLite snapshot with SQLite's backup API. Make the bitmap bundle from the same snapshot with `python deploy/vercel/export_index.py <snapshot> <staging>/catalog-index.sqlite`. Import the full snapshot into the Turso group in Mumbai.
 3. Use a staging directory containing the files in this directory (except `export_index.py`), the `backend` Python modules, `backend/requirements.txt` copied to its root, and the compiled `frontend/dist` files. Copy the compiled frontend to `public/` so Vercel can serve it as static assets.
 4. Link the existing Vercel project. Add `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` to its production environment as server-side variables. Use a database-specific token with `catalog:data_read`, `inventory:data_read`, and `holds:data_read,data_add,data_update`.
-5. Deploy with `vercel deploy --prod --skip-domain`. Confirm `/health` reports `storage: "turso"` and an inventory size of `9000000`. Test search and reservation before running `vercel promote`.
+5. Before deploying total counts to an existing Turso catalog, run `CREATE INDEX IF NOT EXISTS holds_expiration ON holds (expires_ms);` on the Mumbai database. New catalog imports include the index. It lets a total count skip expired reservations without changing catalog rows or hold expiry.
+6. Deploy with `vercel deploy --prod --skip-domain`. Confirm `/health` reports `storage: "turso"` and an inventory size of `9000000`. Test search and reservation before running `vercel promote`.
 
 The [original load benchmark](benchmark.md) used local SQLite. The hosted configuration uses a remote database and has its own free-tier usage limits.
 

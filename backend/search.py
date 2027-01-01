@@ -50,6 +50,7 @@ class SearchRequest(BaseModel):
     sort: Sort = "number_asc"
     limit: int = Field(default=25, ge=1, le=100)
     cursor: str | None = Field(default=None, max_length=240)
+    include_total: bool = False
 
     @field_validator("minimum", "maximum")
     @classmethod
@@ -73,6 +74,7 @@ class Match(BaseModel):
 class SearchPage(BaseModel):
     results: list[Match]
     next_cursor: str | None
+    total_results: int | None = None
 
 
 class InvalidCursor(ValueError):
@@ -80,7 +82,7 @@ class InvalidCursor(ValueError):
 
 
 def cursor_signature(query: SearchRequest, generation: str) -> str:
-    criteria = query.model_dump(exclude={"cursor", "limit"})
+    criteria = query.model_dump(exclude={"cursor", "limit", "include_total"})
     criteria["patterns"] = sorted(set(query.patterns))
     encoded = json.dumps([generation, criteria], sort_keys=True).encode()
     return hashlib.sha256(encoded).hexdigest()[:24]
@@ -196,9 +198,9 @@ class SearchIndex:
             candidates = None
         else:
             candidates = FrozenBitMap.union(*matches) if len(matches) > 1 else matches[0]
-        status = None if query.availability == "all" else self.bitmap(
-            "status:1" if query.availability == "available" else "status:0"
-        )
+        if query.availability != "all":
+            status = self.bitmap("status:1" if query.availability == "available" else "status:0")
+            candidates = status if candidates is None else candidates & status
         descending = query.sort == "number_desc"
         results = []
         with self.read_connection() as connection:
@@ -206,11 +208,9 @@ class SearchIndex:
             cutoff = now_ms()
             for group_index in range(group_start, len(groups)):
                 group = groups[group_index]
-                constraints = [value for value in (candidates, status, group)
-                               if value is not None]
-                bitmap = FrozenBitMap.intersection(*constraints) if len(constraints) > 1 else (
-                    constraints[0] if constraints else None
-                )
+                bitmap = candidates
+                if group is not None:
+                    bitmap = group if bitmap is None else bitmap & group
                 minimum, maximum = low, high
                 if group_index == group_start and anchor is not None:
                     if descending:
@@ -227,11 +227,48 @@ class SearchIndex:
                         token = json.dumps([signature, last_group, results[-1].id],
                                            separators=(",", ":")).encode()
                         return SearchPage(
-                            results=results, next_cursor=base64.urlsafe_b64encode(token).decode()
+                            results=results,
+                            next_cursor=base64.urlsafe_b64encode(token).decode(),
+                            total_results=self.count_results(connection, query, candidates, low, high, cutoff)
+                            if query.include_total else None,
                         )
                     results.append(Match(id=row[0], number=row[1], available=bool(row[2])))
                     last_group = group_index
-        return SearchPage(results=results, next_cursor=None)
+            total = None
+            if query.include_total:
+                # An exhausted first page already contains every visible match.
+                total = len(results) if query.cursor is None else self.count_results(
+                    connection, query, candidates, low, high, cutoff,
+                )
+        return SearchPage(results=results, next_cursor=None, total_results=total)
+
+    @staticmethod
+    def count_results(connection, query, candidates, low, high, cutoff):
+        if low > high:
+            return 0
+        total = high - low + 1 if candidates is None else candidates.range_cardinality(low, high + 1)
+        if not total or query.availability == "unavailable":
+            return total
+
+        active = "h.expires_ms > ? AND h.number_id BETWEEN ? AND ?"
+        params = (cutoff, low, high)
+        if query.scope == "auto" and "XXXXXXXXXX" in query.patterns:
+            return total - connection.execute(f"""
+                SELECT COUNT(*) FROM holds AS h INDEXED BY holds_expiration WHERE {active}
+            """, params).get
+
+        # Only live holds need a number lookup. The bitmap already counts the inventory matches.
+        patterns = [
+            ("*" if query.scope == "auto" and len(pattern) == 10 else "") + pattern.replace("X", "?")
+            for pattern in dict.fromkeys(query.patterns)
+        ]
+        alternatives = " OR ".join("i.number GLOB ?" for _ in patterns)
+        return total - connection.execute(f"""
+            SELECT COUNT(*)
+            FROM holds AS h INDEXED BY holds_expiration
+            CROSS JOIN inventory AS i ON i.id = h.number_id
+            WHERE {active} AND ({alternatives})
+        """, (*params, *patterns)).get
 
     def bounds(self, connection, query):
         low, high = 1, self.last_id

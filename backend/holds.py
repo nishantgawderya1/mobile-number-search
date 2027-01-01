@@ -9,6 +9,7 @@ import apsw
 
 from pydantic import BaseModel
 
+from .catalog import HOLD_EXPIRATION_INDEX
 from .search import connect, now_ms
 
 HOLD_MS = 300_000
@@ -31,6 +32,11 @@ class HoldResponse(BaseModel):
 class HoldStore:
     def __init__(self, database: Path):
         self.connection = connect(database, write=True)
+        try:
+            self.connection.execute(HOLD_EXPIRATION_INDEX)
+        except BaseException:
+            self.connection.close()
+            raise
         self.lock = Lock()
 
     def close(self):

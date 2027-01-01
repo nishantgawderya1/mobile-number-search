@@ -18,12 +18,14 @@ test("filters, sorts and paginates live inventory", async ({ page }) => {
   await page.getByRole("button", { name: "Search numbers" }).click();
 
   await expect(table.getByRole("button", { name: "Hold 9876500004" })).toBeVisible();
+  await expect(page.getByRole("status")).toContainText("17 results found");
   await expect(table.getByRole("button", { name: "Hold 9876500003" })).toHaveCount(0);
   await expect(table.locator("mark").first()).toBeVisible();
 
   await page.getByRole("button", { name: "Next", exact: true }).click();
   await expect(page.getByRole("navigation", { name: "Search result pages" })).toContainText("Page 2");
   await expect(table.getByRole("button", { name: "Hold 9876500012" })).toBeVisible();
+  await expect(page.getByRole("status")).toContainText("17 results found");
   await page.getByRole("button", { name: "Previous" }).click();
   await expect(table.getByRole("button", { name: "Hold 9876500004" })).toBeVisible();
 
@@ -39,20 +41,21 @@ test("filters, sorts and paginates live inventory", async ({ page }) => {
   await page.getByLabel("Availability", { exact: true }).selectOption("unavailable");
   await page.getByRole("button", { name: "Search numbers" }).click();
   await expect(table.getByRole("row").last()).toContainText("9876500019");
+  await expect(page.getByRole("status")).toContainText("1 result found");
   await expect(table.getByRole("button")).toHaveCount(0);
 
   await page.getByRole("textbox", { name: "Pattern 1", exact: true }).fill("0000000000");
   await page.getByRole("button", { name: "Remove pattern 2" }).click();
   await page.getByRole("button", { name: "Search numbers" }).click();
   await expect(page.getByRole("heading", { name: "No matching numbers" })).toBeVisible();
-  await expect(page.getByRole("status")).toContainText(/0 numbers on this page · Returned in (?:<1|\d+) ms/);
+  await expect(page.getByRole("status")).toContainText(/0 results found · Returned in (?:<1|\d+) ms/);
 });
 
 test("reports the request duration and explains the patterns that matched each number", async ({ page }) => {
   await page.goto("/");
   const resultsStatus = page.getByRole("status");
   const table = page.getByRole("table", { name: "Matching mobile numbers" });
-  await expect(resultsStatus).toContainText(/8 numbers on this page · Returned in (?:<1|\d+) ms/);
+  await expect(resultsStatus).toContainText(/21 results found · Returned in (?:<1|\d+) ms/);
   await expect(table.locator("summary")).toHaveCount(0);
 
   await page.route("**/search", async (route) => {
@@ -124,6 +127,7 @@ test("two browser sessions contend for one hold and the winner sees the countdow
     await expect(loser.getByRole("alert")).toContainText("is no longer available");
     for (const page of pages) {
       await expect(page.getByRole("heading", { name: "No matching numbers" })).toBeVisible();
+      await expect(page.getByText(/0 results found/)).toBeVisible();
     }
 
     await winner.reload();
