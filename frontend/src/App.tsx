@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ArrowDownUp, ArrowLeft, ArrowRight, ChevronDown, Clock3, Copy, LockKeyhole, Search } from "lucide-react";
 import { ApiError, search, type Criteria, type Hold, type SearchPage, type Sort } from "./api";
-import { applyDraft, emptyDraft, initialCriteria, matchedPositions, validateDraft, type InputError, type SearchDraft } from "./criteria";
+import { applyDraft, emptyDraft, explainMatches, initialCriteria, validateDraft, type InputError, type SearchDraft } from "./criteria";
 import { Filters } from "./Filters";
 import { countdown, useHolds } from "./useHolds";
 
-type Query = { criteria: Criteria; cursors: (string | null)[]; index: number };
-type View = { query: Query; page?: SearchPage; error?: string };
-const firstPage = (criteria: Criteria): Query => ({ criteria, cursors: [null], index: 0 });
+type Query = { criteria: Criteria; cursors: (string | null)[]; index: number; showMatchDetails: boolean };
+type View = { query: Query } & (
+  { page: SearchPage; elapsedMs: number; error?: never } | { page?: never; elapsedMs?: never; error: string }
+);
+const firstPage = (criteria: Criteria, showMatchDetails = false): Query => ({
+  criteria, cursors: [null], index: 0, showMatchDetails,
+});
 
 export function App() {
   const [draft, setDraft] = useState(emptyDraft);
@@ -20,8 +24,12 @@ export function App() {
 
   useEffect(() => {
     const controller = new AbortController();
+    const startedAt = performance.now();
     search(query.criteria, query.cursors[query.index], controller.signal).then(
-      (page) => { if (!controller.signal.aborted) setView({ query, page }); },
+      (page) => {
+        if (controller.signal.aborted) return;
+        setView({ query, page, elapsedMs: performance.now() - startedAt });
+      },
       (failure: unknown) => {
         if (controller.signal.aborted) return;
         const message = failure instanceof ApiError && query.index > 0 && failure.status === 422
@@ -51,7 +59,9 @@ export function App() {
       requestAnimationFrame(() => document.getElementById(validation.field)?.focus());
       return;
     }
-    setQuery(firstPage(applyDraft(draft, query.criteria)));
+    const criteria = applyDraft(draft, query.criteria);
+    const showMatchDetails = criteria.patterns.length > 1 && draft.patterns.some((value) => value.trim());
+    setQuery(firstPage(criteria, showMatchDetails));
     if (window.matchMedia("(max-width: 760px)").matches) {
       requestAnimationFrame(() => document.getElementById("results-title")?.focus());
     }
@@ -131,13 +141,18 @@ export function App() {
                 <h2 id="results-title" tabIndex={-1}>Search results</h2>
                 <p className="hint results-count" role="status">
                   {loading ? "Searching…" : page ? `${page.results.length} ${page.results.length === 1 ? "number" : "numbers"} on this page` : "Results unavailable"}
+                  {current?.elapsedMs !== undefined && (
+                    <> <span aria-hidden="true">·</span>{" "}
+                      <span className="search-timing">Returned in {current.elapsedMs < 1 ? "<1" : Math.round(current.elapsedMs)} ms</span>
+                    </>
+                  )}
                 </p>
               </div>
               <div className="select sort">
                 <ArrowDownUp size={15} className="sort-icon" />
                 <label className="sr-only" htmlFor="sort">Sort results</label>
                 <select id="sort" value={query.criteria.sort}
-                  onChange={(event) => setQuery(firstPage({ ...query.criteria, sort: event.target.value as Sort }))}>
+                  onChange={(event) => setQuery(firstPage({ ...query.criteria, sort: event.target.value as Sort }, query.showMatchDetails))}>
                   <option value="number_asc">Number ascending</option>
                   <option value="number_desc">Number descending</option>
                   <option value="availability">Available first</option>
@@ -156,7 +171,7 @@ export function App() {
                 <div className="message">
                   <h3>Search couldn’t load</h3><p>{current.error}</p>
                   <button type="button" className="button secondary" onClick={() => query.index
-                    ? setQuery(firstPage(query.criteria)) : refresh()}>
+                    ? setQuery(firstPage(query.criteria, query.showMatchDetails)) : refresh()}>
                     {query.index ? "Back to first page" : "Try again"}
                   </button>
                 </div>
@@ -172,15 +187,23 @@ export function App() {
                   <thead><tr><th scope="col">Mobile number</th><th scope="col">Availability</th><th scope="col"><span className="sr-only">Action</span></th></tr></thead>
                   <tbody>
                     {page.results.map((match) => {
-                      const positions = matchedPositions(match.number, query.criteria.patterns, query.criteria.scope);
+                      const { patterns, positions } = explainMatches(match.number, query.criteria.patterns, query.criteria.scope);
                       return (
                         <tr key={match.id}>
-                          <td className="number mono">
+                          <td className="number">
                             <span className="sr-only">{match.number}</span>
-                            <span aria-hidden="true">
+                            <span className="mono" aria-hidden="true">
                               {[...match.number].map((digit, index) => positions.has(index)
                                 ? <mark key={index}>{digit}</mark> : <span key={index}>{digit}</span>)}
                             </span>
+                            {query.showMatchDetails && patterns.length > 0 && (
+                              <details className="match-detail">
+                                <summary>Why this matched<span className="sr-only"> {match.number}</span></summary>
+                                <ul aria-label="Matching patterns">
+                                  {patterns.map((pattern) => <li key={pattern}><code>{pattern}</code></li>)}
+                                </ul>
+                              </details>
+                            )}
                           </td>
                           <td><span className={`availability ${match.available ? "available" : ""}`}>
                             <span aria-hidden="true" />{match.available ? "Available" : "Unavailable"}

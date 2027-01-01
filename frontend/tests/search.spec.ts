@@ -45,6 +45,45 @@ test("filters, sorts and paginates live inventory", async ({ page }) => {
   await page.getByRole("button", { name: "Remove pattern 2" }).click();
   await page.getByRole("button", { name: "Search numbers" }).click();
   await expect(page.getByRole("heading", { name: "No matching numbers" })).toBeVisible();
+  await expect(page.getByRole("status")).toContainText(/0 numbers on this page · Returned in (?:<1|\d+) ms/);
+});
+
+test("reports the request duration and explains the patterns that matched each number", async ({ page }) => {
+  await page.goto("/");
+  const resultsStatus = page.getByRole("status");
+  const table = page.getByRole("table", { name: "Matching mobile numbers" });
+  await expect(resultsStatus).toContainText(/8 numbers on this page · Returned in (?:<1|\d+) ms/);
+  await expect(table.locator("summary")).toHaveCount(0);
+
+  await page.route("**/search", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await route.continue();
+  }, { times: 1 });
+  await page.getByRole("textbox", { name: "Pattern 1", exact: true }).fill("98765XXXXX");
+  await page.getByRole("button", { name: "Add pattern" }).click();
+  await page.getByRole("textbox", { name: "Pattern 2", exact: true }).fill("XXXXX00004");
+  await page.getByRole("button", { name: "Add pattern" }).click();
+  await page.getByRole("textbox", { name: "Pattern 3", exact: true }).fill("X9X9X9X9X9X");
+  await page.getByRole("button", { name: "Search numbers" }).click();
+
+  const row = table.getByRole("row").filter({ has: page.getByRole("button", { name: "Hold 9876500004", exact: true }) });
+  const summary = row.locator("summary");
+  const matches = row.getByRole("listitem");
+  await expect(summary).toBeVisible();
+  expect(Number((await resultsStatus.textContent())?.match(/Returned in (\d+) ms/)?.[1])).toBeGreaterThanOrEqual(110);
+  await expect(matches).toHaveCount(0);
+  await summary.focus();
+  await summary.press("Enter");
+  await expect(matches).toHaveText(["98765XXXXX", "XXXXX00004"]);
+  await page.setViewportSize({ width: 320, height: 760 });
+  await expect(matches.first()).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+
+  await page.getByRole("button", { name: "Remove pattern 3" }).click();
+  await page.getByRole("button", { name: "Remove pattern 2" }).click();
+  await page.getByRole("button", { name: "Search numbers" }).click();
+  await expect(table.getByRole("button", { name: "Hold 9876500004", exact: true })).toBeVisible();
+  await expect(table.locator("summary")).toHaveCount(0);
 });
 
 test("two browser sessions contend for one hold and the winner sees the countdown", async ({ browser, baseURL }) => {

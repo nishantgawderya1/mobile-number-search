@@ -39,15 +39,17 @@ export function applyDraft(draft: SearchDraft, current: Criteria): Criteria {
   return { ...current, ...draft, patterns, minimum: draft.minimum.trim() || null, maximum: draft.maximum.trim() || null };
 }
 
-export function matchedPositions(number: string, patterns: string[], scope: Scope): Set<number> {
+export function explainMatches(number: string, patterns: string[], scope: Scope) {
+  const matchingPatterns: string[] = [];
   const positions = new Set<number>();
   for (const pattern of patterns) {
     const offset = scope === "auto" && pattern.length === 10 ? number.length - 10 : 0;
     if (number.length - offset !== pattern.length) continue;
     if (![...pattern].every((char, index) => char === "X" || char === number[index + offset])) continue;
+    matchingPatterns.push(pattern);
     [...pattern].forEach((char, index) => {
       if (char !== "X") positions.add(index + offset);
     });
   }
-  return positions;
+  return { patterns: matchingPatterns, positions };
 }

@@ -134,6 +134,7 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 .results { min-width: 0; overflow: clip; }
 .results-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 19px 22px 16px; }
 .results-count { margin-top: 5px; }
+.search-timing { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .sort select { min-height: 36px; padding-left: 32px; font-size: 12px; font-weight: 540; }
 .sort > .sort-icon { left: 10px; }
 table { width: 100%; border-collapse: collapse; text-align: left; }
@@ -145,6 +146,11 @@ th { height: 36px; font-size: 11.5px; font-weight: 620; color: #4d5b51; border-b
 tr:hover td { background: #f8f9f4; }
 td.number { font-size: 17px; font-weight: 500; letter-spacing: .035em; white-space: nowrap; }
 mark { background: #e4efe4; color: #234e3e; padding-block: 1px; }
+.match-detail { color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.4; letter-spacing: normal; }
+.match-detail summary { width: fit-content; min-height: 24px; line-height: 24px; cursor: pointer; }
+.match-detail summary:hover { color: var(--accent); text-decoration: underline; text-underline-offset: .18em; }
+.match-detail ul { margin: 0 0 3px; padding-left: 18px; list-style: disc; }
+.match-detail code { font: 400 11px/1.55 "IBM Plex Mono", monospace; }
 .availability { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: #59635d; }
 .availability > span { width: 7px; height: 7px; border-radius: 50%; background: #788177; }
 .availability.available { color: #315a47; }
