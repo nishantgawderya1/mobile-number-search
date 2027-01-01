@@ -1,14 +1,16 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
 from threading import Barrier
 
+import httpx
 import pytest
 
 from backend.catalog import build_catalog
 from backend.holds import HOLD_MS, UnavailableNumber, UnknownNumber
 from backend.search import connect
-from backend.turso import Rows, TursoCatalog
+from backend.turso import BackendUnavailable, RequestBatch, Rows, TursoBusy, TursoCatalog, TursoClient
 
 
 def test_atomic_cloud_hold_statement_can_race_and_retry(tmp_path):
@@ -23,6 +25,7 @@ def test_atomic_cloud_hold_statement_can_race_and_retry(tmp_path):
     cloud = object.__new__(TursoCatalog)
     cloud.client = LocalQueryClient()
     cloud.checked = True
+    cloud.hold_batch = RequestBatch(cloud.claim_many)
     gate = Barrier(2, timeout=5)
 
     def claim(token):
@@ -50,3 +53,50 @@ def test_atomic_cloud_hold_statement_can_race_and_retry(tmp_path):
     after_expiry = cloud.hold(2, users[1 - winner], "new-attempt")
     assert after_expiry.number == results[winner].number
     assert after_expiry.expires_at.timestamp() * 1000 > before
+
+    duplicate = (3, "same-owner", "same-attempt")
+    first, replay, conflict, other = cloud.claim_many((
+        duplicate, duplicate, (3, "different-owner", "same-attempt"), (4, "same-owner", "different"),
+    ))
+    assert first and first == replay
+    assert conflict is None
+    assert other and other[0] != first[0]
+
+
+@pytest.mark.parametrize("failures,code,message,expected_attempts", [
+    (1, "SQLITE_UNKNOWN", "Database connections limit exceeded, try to reduce concurrency", 2),
+    (4, "SQLITE_UNKNOWN", "Database connections limit exceeded, try to reduce concurrency", 4),
+    (1, "SQLITE_AUTH", "Not authorized", 1),
+])
+def test_turso_closes_each_stream_and_retries_only_contention(
+    monkeypatch, failures, code, message, expected_attempts,
+):
+    monkeypatch.setattr("backend.turso.time.sleep", lambda _: None)
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        result = {"type": "ok", "response": {"result": {
+            "rows": [[{"type": "integer", "value": "42"}]],
+        }}}
+        if len(requests) <= failures:
+            result = {"type": "error", "error": {"code": code, "message": message}}
+        return httpx.Response(200, json={"results": [result, {"type": "ok"}]})
+
+    with closing(TursoClient("https://test.turso.io", "fixture")) as client:
+        client.http.close()
+        client.http = httpx.Client(transport=httpx.MockTransport(respond))
+        if failures == 4:
+            with pytest.raises(TursoBusy):
+                client.execute("SELECT ?", (42,))
+        elif code == "SQLITE_AUTH":
+            with pytest.raises(BackendUnavailable):
+                client.execute("SELECT ?", (42,))
+        else:
+            assert client.execute("SELECT ?", (42,)).get == 42
+
+    assert len(requests) == expected_attempts
+    for request in requests:
+        assert "baton" not in request
+        assert [step["type"] for step in request["requests"]] == ["execute", "close"]
+        assert request["requests"][0]["stmt"]["sql"] == "SELECT ?"
