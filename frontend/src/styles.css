@@ -135,6 +135,7 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 .results-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 19px 22px 16px; }
 .results-count { margin-top: 5px; }
 .search-timing { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.sort { flex-shrink: 0; }
 .sort select { min-height: 36px; padding-left: 32px; font-size: 12px; font-weight: 540; }
 .sort > .sort-icon { left: 10px; }
 table { width: 100%; border-collapse: collapse; text-align: left; }
@@ -218,4 +219,7 @@ mark { background: #e4efe4; color: #234e3e; padding-block: 1px; }
   .row-action { width: 58px; }
   .hold-button { padding-inline: 6px; gap: 4px; }
   .hold-button svg { display: none; }
+}
+@media (max-width: 350px) {
+  .results-heading { flex-direction: column; gap: 8px; }
 }
