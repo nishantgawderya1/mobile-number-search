@@ -11,6 +11,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Path as RoutePath, 
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from .holds import HoldResponse, HoldStore, UnavailableNumber, UnknownNumber
@@ -95,7 +96,7 @@ def create_app(database: Path | None = None):
         return Session(token=secrets.token_hex(32))
 
     @app.post("/numbers/{number_id}/hold")
-    def hold(
+    async def hold(
         number_id: Annotated[int, RoutePath(ge=1, le=2**32 - 1)],
         token: Annotated[str, Depends(session_token)],
         request_key: Annotated[str, Header(
@@ -103,7 +104,9 @@ def create_app(database: Path | None = None):
         )],
     ) -> HoldResponse:
         try:
-            return app.state.holds.hold(number_id, token, request_key)
+            if cloud is not None:
+                return await cloud.hold(number_id, token, request_key)
+            return await run_in_threadpool(app.state.holds.hold, number_id, token, request_key)
         except UnknownNumber as error:
             raise HTTPException(404, "Unknown inventory number") from error
         except UnavailableNumber as error:

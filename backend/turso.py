@@ -1,5 +1,6 @@
 """Server-side Turso access for the Vercel deployment."""
 
+import asyncio
 import hashlib
 import logging
 import random
@@ -12,10 +13,11 @@ from threading import Lock, Thread
 from urllib.parse import urlsplit
 
 import httpx
+from pyroaring import FrozenBitMap
 
 from .catalog import SCHEMA_VERSION
 from .holds import HOLD_MS, HoldResponse, UnavailableNumber, UnknownNumber
-from .search import SearchIndex
+from .search import EMPTY, SearchIndex, connect
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,7 @@ INSERT INTO holds (number_id, owner, request_key, expires_ms)
 SELECT i.id, r.owner, r.request_key, CAST(unixepoch('subsec') * 1000 AS INTEGER) + {HOLD_MS}
 FROM requested AS r JOIN inventory AS i ON i.id = r.number_id
 WHERE i.available = 1
+  AND EXISTS (SELECT 1 FROM catalog WHERE version = ? AND generation = ?)
 ON CONFLICT (number_id) DO UPDATE SET
     owner = excluded.owner,
     request_key = excluded.request_key,
@@ -56,31 +59,39 @@ class RequestBatch:
         self.pending = []
         self.running = False
 
-    def submit(self, *args):
+    def enqueue(self, *args):
         future = Future()
         with self.lock:
             self.pending.append((args, future))
             if not self.running:
                 self.running = True
                 Thread(target=self.drain, daemon=True).start()
-        return future.result()
+        return future
+
+    def submit(self, *args):
+        return self.enqueue(*args).result()
+
+    async def submit_async(self, *args):
+        return await asyncio.wrap_future(self.enqueue(*args))
 
     def drain(self):
         while True:
             time.sleep(0.018)
             with self.lock:
                 batch, self.pending = self.pending[:16], self.pending[16:]
-            arguments, futures = zip(*batch, strict=True)
-            try:
-                results = self.perform(arguments)
-                if len(results) != len(futures):
-                    raise BackendUnavailable
-            except Exception as error:
-                for future in futures:
-                    future.set_exception(error)
-            else:
-                for future, result in zip(futures, results, strict=True):
-                    future.set_result(result)
+            batch = [(args, future) for args, future in batch if future.set_running_or_notify_cancel()]
+            if batch:
+                arguments, futures = zip(*batch, strict=True)
+                try:
+                    results = self.perform(arguments)
+                    if len(results) != len(futures):
+                        raise BackendUnavailable
+                except Exception as error:
+                    for future in futures:
+                        future.set_exception(error)
+                else:
+                    for future, result in zip(futures, results, strict=True):
+                        future.set_result(result)
             with self.lock:
                 if not self.pending:
                     self.running = False
@@ -135,7 +146,7 @@ class TursoClient:
             headers={"Authorization": f"Bearer {token}"},
             timeout=httpx.Timeout(8.0, connect=3.0, pool=0.75),
             limits=httpx.Limits(max_connections=12, max_keepalive_connections=12),
-            follow_redirects=False,
+            follow_redirects=False, trust_env=False,
         )
 
     def close(self):
@@ -189,8 +200,8 @@ class TursoClient:
 
 
 class BatchedRead:
-    def __init__(self, client):
-        self.batch = RequestBatch(client.pipeline)
+    def __init__(self, perform):
+        self.batch = RequestBatch(perform)
 
     def execute(self, sql, args=()):
         return self.batch.submit(sql, args)
@@ -198,15 +209,34 @@ class BatchedRead:
 
 class TursoCatalog(SearchIndex):
     def __init__(self, index: Path, url, token):
-        self.load_catalog(index, "SELECT last_id FROM inventory_info")
+        started = time.perf_counter()
+        self.index = connect(index)
+        version, self.generation = self.index.execute("SELECT version, generation FROM catalog").get
+        if version != SCHEMA_VERSION:
+            self.index.close()
+            raise ValueError(f"Unsupported catalog version: {version}")
+        self.last_id = self.index.execute("SELECT last_id FROM inventory_info").get
+        self.bitmaps = {}
+        self.bitmap_lock = Lock()
         self.client = TursoClient(url, token)
-        self.reader = BatchedRead(self.client)
+        self.reader = BatchedRead(self.read_many)
         self.hold_batch = RequestBatch(self.claim_many)
-        self.checked = False
-        self.check_lock = Lock()
+        logger.info("Loaded cloud catalog metadata in %.1f ms; bitmaps loaded on demand",
+                    (time.perf_counter() - started) * 1000)
 
     def close(self):
         self.client.close()
+        self.index.close()
+
+    def bitmap(self, key):
+        cached = self.bitmaps.get(key)
+        if cached is not None:
+            return cached
+        with self.bitmap_lock:
+            if key not in self.bitmaps:
+                data = self.index.execute("SELECT data FROM bitmaps WHERE name = ?", (key,)).get
+                self.bitmaps[key] = FrozenBitMap.deserialize(data) if data else EMPTY
+            return self.bitmaps[key]
 
     def verify(self):
         values = self.client.execute("""
@@ -217,16 +247,17 @@ class TursoCatalog(SearchIndex):
             logger.error("Turso inventory and deployed index do not match")
             raise BackendUnavailable
 
-    def ensure_verified(self):
-        if not self.checked:
-            with self.check_lock:
-                if not self.checked:
-                    self.verify()
-                    self.checked = True
+    def read_many(self, queries):
+        identity, *pages = self.client.pipeline([
+            ("SELECT version, generation FROM catalog", ()), *queries,
+        ])
+        if identity.get != (SCHEMA_VERSION, self.generation):
+            logger.error("Turso inventory and deployed index do not match")
+            raise BackendUnavailable
+        return pages
 
     @contextmanager
     def read_connection(self):
-        self.ensure_verified()
         # Catalog bounds are immutable. Each result batch checks holds in one
         # live statement whose stream closes before the response is returned.
         yield self.reader
@@ -234,19 +265,19 @@ class TursoCatalog(SearchIndex):
     def claim_many(self, attempts):
         identities = dict.fromkeys(attempts)
         values = ", ".join("(?, ?, ?)" for _ in identities)
-        claimed = self.client.execute(
-            CLAIM.format(values=values), tuple(value for key in identities for value in key),
-        )
+        params = tuple(value for key in identities for value in key)
+        claimed = self.client.execute(CLAIM.format(values=values),
+                                      (*params, SCHEMA_VERSION, self.generation))
         matched = {(number_id, owner, request_key): (number, expiry)
                    for number_id, owner, request_key, number, expiry in claimed}
         return [matched.get(identity) for identity in attempts]
 
-    def hold(self, number_id, session_token, request_key):
-        self.ensure_verified()
+    async def hold(self, number_id, session_token, request_key):
         owner = hashlib.sha256(session_token.encode("ascii")).hexdigest()
-        claimed = self.hold_batch.submit(number_id, owner, request_key)
+        claimed = await self.hold_batch.submit_async(number_id, owner, request_key)
         if claimed is None:
-            if self.client.execute("SELECT id FROM inventory WHERE id = ?", (number_id,)).get is None:
+            found = await self.reader.batch.submit_async("SELECT id FROM inventory WHERE id = ?", (number_id,))
+            if found.get is None:
                 raise UnknownNumber
             raise UnavailableNumber
         number, expiry = claimed

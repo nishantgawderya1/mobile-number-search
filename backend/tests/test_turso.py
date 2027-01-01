@@ -1,3 +1,4 @@
+import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -10,7 +11,8 @@ import pytest
 from backend.catalog import build_catalog
 from backend.holds import HOLD_MS, UnavailableNumber, UnknownNumber
 from backend.search import connect
-from backend.turso import BackendUnavailable, RequestBatch, Rows, TursoBusy, TursoCatalog, TursoClient
+from backend.turso import BackendUnavailable, BatchedRead, RequestBatch, Rows, TursoBusy, TursoCatalog, TursoClient
+from deploy.vercel.export_index import export
 
 
 def test_atomic_cloud_hold_statement_can_race_and_retry(tmp_path):
@@ -22,16 +24,20 @@ def test_atomic_cloud_hold_statement_can_race_and_retry(tmp_path):
             with closing(connect(path, write=True)) as connection:
                 return Rows(connection.execute(sql, args).fetchall())
 
+        def pipeline(self, queries):
+            return [self.execute(sql, args) for sql, args in queries]
+
     cloud = object.__new__(TursoCatalog)
     cloud.client = LocalQueryClient()
-    cloud.checked = True
+    cloud.generation = cloud.client.execute("SELECT generation FROM catalog", ()).get
+    cloud.reader = BatchedRead(cloud.read_many)
     cloud.hold_batch = RequestBatch(cloud.claim_many)
     gate = Barrier(2, timeout=5)
 
     def claim(token):
         gate.wait()
         try:
-            return cloud.hold(2, token, "attempt")
+            return asyncio.run(cloud.hold(2, token, "attempt"))
         except UnavailableNumber:
             return None
 
@@ -42,15 +48,15 @@ def test_atomic_cloud_hold_statement_can_race_and_retry(tmp_path):
     assert sum(hold is not None for hold in results) == 1
     winner = next(index for index, hold in enumerate(results) if hold is not None)
     assert results[winner].expires_at.timestamp() * 1000 - before == pytest.approx(HOLD_MS, abs=1000)
-    assert cloud.hold(2, users[winner], "attempt") == results[winner]
+    assert asyncio.run(cloud.hold(2, users[winner], "attempt")) == results[winner]
     with pytest.raises(UnknownNumber):
-        cloud.hold(11, users[winner], "missing")
+        asyncio.run(cloud.hold(11, users[winner], "missing"))
     with pytest.raises(UnavailableNumber):
-        cloud.hold(1, users[winner], "unavailable")
+        asyncio.run(cloud.hold(1, users[winner], "unavailable"))
 
     with closing(connect(path, write=True)) as connection:
         connection.execute("UPDATE holds SET expires_ms = 0 WHERE number_id = 2")
-    after_expiry = cloud.hold(2, users[1 - winner], "new-attempt")
+    after_expiry = asyncio.run(cloud.hold(2, users[1 - winner], "new-attempt"))
     assert after_expiry.number == results[winner].number
     assert after_expiry.expires_at.timestamp() * 1000 > before
 
@@ -61,6 +67,25 @@ def test_atomic_cloud_hold_statement_can_race_and_retry(tmp_path):
     assert first and first == replay
     assert conflict is None
     assert other and other[0] != first[0]
+
+    cloud.generation = "stale"
+    assert cloud.claim_many(((7, "owner", "stale"),)) == [None]
+    with pytest.raises(BackendUnavailable):
+        asyncio.run(cloud.hold(7, users[0], "stale"))
+
+
+def test_cloud_loads_bitmap_on_demand(tmp_path):
+    path = tmp_path / "inventory.sqlite"
+    index = tmp_path / "index.sqlite"
+    build_catalog(path, count=25)
+    export(path, index)
+    with closing(TursoCatalog(index, "https://test.turso.io", "fixture")) as cloud:
+        assert cloud.last_id == 25
+        assert cloud.bitmaps == {}
+        available = cloud.bitmap("status:1")
+        assert len(available) == 22
+        assert list(cloud.bitmaps) == ["status:1"]
+        assert cloud.bitmap("status:1") is available
 
 
 @pytest.mark.parametrize("failures,code,message,expected_attempts", [
