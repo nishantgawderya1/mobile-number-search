@@ -5,6 +5,7 @@ import binascii
 import hashlib
 import json
 import time
+from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
 from queue import Empty, LifoQueue
@@ -120,7 +121,16 @@ def candidate_ids(bitmap, low, high, descending):
 
 class SearchIndex:
     def __init__(self, database: Path):
-        self.database = database
+        self.load_catalog(database, "SELECT MAX(id) FROM inventory")
+        self.readers = LifoQueue()
+        try:
+            for _ in range(8):
+                self.readers.put(connect(database))
+        except BaseException:
+            self.close()
+            raise
+
+    def load_catalog(self, database: Path, size_query: str):
         connection = connect(database)
         try:
             version, self.generation = connection.execute(
@@ -132,16 +142,21 @@ class SearchIndex:
                 key: FrozenBitMap.deserialize(data)
                 for key, data in connection.execute("SELECT name, data FROM bitmaps")
             }
-            self.last_id = connection.execute("SELECT MAX(id) FROM inventory").get
+            self.last_id = connection.execute(size_query).get
         finally:
             connection.close()
-        self.readers = LifoQueue()
+
+    @contextmanager
+    def read_connection(self):
         try:
-            for _ in range(8):
-                self.readers.put(connect(self.database))
-        except BaseException:
-            self.close()
-            raise
+            connection = self.readers.get(timeout=1)
+        except Empty as error:
+            raise apsw.BusyError("Search connection pool is busy") from error
+        try:
+            with connection:
+                yield connection
+        finally:
+            self.readers.put_nowait(connection)
 
     def close(self):
         while not self.readers.empty():
@@ -186,43 +201,36 @@ class SearchIndex:
         )
         descending = query.sort == "number_desc"
         results = []
-        try:
-            connection = self.readers.get(timeout=1)
-        except Empty as error:
-            raise apsw.BusyError("Search connection pool is busy") from error
-        try:
-            with connection:
-                low, high = self.bounds(connection, query)
-                cutoff = now_ms()
-                for group_index in range(group_start, len(groups)):
-                    group = groups[group_index]
-                    constraints = [value for value in (candidates, status, group)
-                                   if value is not None]
-                    bitmap = FrozenBitMap.intersection(*constraints) if len(constraints) > 1 else (
-                        constraints[0] if constraints else None
-                    )
-                    minimum, maximum = low, high
-                    if group_index == group_start and anchor is not None:
-                        if descending:
-                            maximum = min(maximum, anchor - 1)
-                        else:
-                            minimum = max(minimum, anchor + 1)
-                    if bitmap is None:
-                        ids = iter(range(maximum, minimum - 1, -1) if descending
-                                   else range(minimum, maximum + 1))
+        with self.read_connection() as connection:
+            low, high = self.bounds(connection, query)
+            cutoff = now_ms()
+            for group_index in range(group_start, len(groups)):
+                group = groups[group_index]
+                constraints = [value for value in (candidates, status, group)
+                               if value is not None]
+                bitmap = FrozenBitMap.intersection(*constraints) if len(constraints) > 1 else (
+                    constraints[0] if constraints else None
+                )
+                minimum, maximum = low, high
+                if group_index == group_start and anchor is not None:
+                    if descending:
+                        maximum = min(maximum, anchor - 1)
                     else:
-                        ids = candidate_ids(bitmap, minimum, maximum, descending)
-                    for row in self.visible_rows(connection, ids, cutoff, query.limit + 1):
-                        if len(results) == query.limit:
-                            token = json.dumps([signature, last_group, results[-1].id],
-                                               separators=(",", ":")).encode()
-                            return SearchPage(
-                                results=results, next_cursor=base64.urlsafe_b64encode(token).decode()
-                            )
-                        results.append(Match(id=row[0], number=row[1], available=bool(row[2])))
-                        last_group = group_index
-        finally:
-            self.readers.put_nowait(connection)
+                        minimum = max(minimum, anchor + 1)
+                if bitmap is None:
+                    ids = iter(range(maximum, minimum - 1, -1) if descending
+                               else range(minimum, maximum + 1))
+                else:
+                    ids = candidate_ids(bitmap, minimum, maximum, descending)
+                for row in self.visible_rows(connection, ids, cutoff, query.limit + 1):
+                    if len(results) == query.limit:
+                        token = json.dumps([signature, last_group, results[-1].id],
+                                           separators=(",", ":")).encode()
+                        return SearchPage(
+                            results=results, next_cursor=base64.urlsafe_b64encode(token).decode()
+                        )
+                    results.append(Match(id=row[0], number=row[1], available=bool(row[2])))
+                    last_group = group_index
         return SearchPage(results=results, next_cursor=None)
 
     def bounds(self, connection, query):

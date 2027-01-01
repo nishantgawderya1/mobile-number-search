@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from .holds import HoldResponse, HoldStore, UnavailableNumber, UnknownNumber
 from .search import InvalidCursor, SearchIndex, SearchPage, SearchRequest
+from .turso import BackendUnavailable, TursoCatalog
 
 security = HTTPBearer()
 
@@ -33,9 +34,21 @@ def session_token(auth: Annotated[HTTPAuthorizationCredentials, Depends(security
 
 def create_app(database: Path | None = None):
     path = Path(database or os.environ.get("MOBILE_SEARCH_DB", "data/demo.sqlite")).resolve()
+    turso_url = os.environ.get("TURSO_DATABASE_URL", "").strip() if database is None else None
+    cloud = TursoCatalog(
+        Path(os.environ.get("MOBILE_SEARCH_INDEX")
+             or Path(__file__).resolve().parent.parent / "catalog-index.sqlite").resolve(),
+        turso_url, os.environ["TURSO_AUTH_TOKEN"].strip(),
+    ) if turso_url else None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if cloud is not None:
+            try:
+                yield
+            finally:
+                cloud.close()
+            return
         if not path.is_file():
             raise RuntimeError(f"Inventory is missing at {path}. Run python -m backend.catalog first.")
         with ExitStack() as cleanup:
@@ -46,6 +59,9 @@ def create_app(database: Path | None = None):
             yield
 
     app = FastAPI(title="Mobile Number Search", version="1.0.0", lifespan=lifespan)
+    if cloud is not None:
+        app.state.index = cloud
+        app.state.holds = cloud
 
     @app.middleware("http")
     async def disable_caching(request: Request, call_next):
@@ -55,12 +71,16 @@ def create_app(database: Path | None = None):
 
     @app.exception_handler(apsw.BusyError)
     @app.exception_handler(apsw.LockedError)
+    @app.exception_handler(BackendUnavailable)
     async def busy(_request: Request, _error: Exception):
         return JSONResponse(status_code=503, content={"detail": "Database busy; retry shortly"},
                             headers={"Retry-After": "1"})
 
     @app.get("/health")
     def health():
+        if cloud is not None:
+            cloud.verify()
+            return {"status": "ok", "inventory_size": cloud.last_id, "storage": "turso"}
         return {"status": "ok", "inventory_size": app.state.index.last_id}
 
     @app.post("/search")
