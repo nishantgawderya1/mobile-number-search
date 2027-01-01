@@ -2,7 +2,9 @@
 
 Vercel serves the React UI and runs FastAPI in Mumbai (`bom1`). Turso's Mumbai primary (`aws-ap-south-1`) holds the complete catalog and the live reservations. The function bundles the immutable bitmap index and catalog metadata. Search looks up candidate numbers and active holds in Turso. The server verifies the bundle and remote catalog share the same generation and inventory size.
 
-A hosted hold uses one SQL statement. It inserts the unique number ID or replaces an expired hold. Two requests from different sessions cannot both claim a live hold. The expiry comes from the database clock. Replaying a successful request in the same session returns its existing expiry.
+A hosted hold batch uses one SQL statement. Each entry inserts the unique number ID or replaces an expired hold. Two requests from different sessions cannot both claim a live hold. The expiry comes from the database clock. Replaying a successful request in the same session returns its existing expiry.
+
+Turso reported that its database connection limit was exceeded during the original hosted load test. The API now groups up to 16 overlapping reads per function instance and closes their shared Turso stream in the same network request. It groups up to 16 eligible hold attempts in one atomic write and bounds the HTTP pool and retries on connection contention. The inventory table and catalog generation stay the same.
 
 ## Preparing deployment files
 
@@ -13,6 +15,16 @@ A hosted hold uses one SQL statement. It inserts the unique number ID or replace
 5. Deploy with `vercel deploy --prod --skip-domain`. Confirm `/health` reports `storage: "turso"` and an inventory size of `9000000`. Test search and reservation before running `vercel promote`.
 
 The [original load benchmark](benchmark.md) used local SQLite. The hosted configuration uses a remote database and has its own free-tier usage limits.
+
+## Hosted throughput retest
+
+The original hosted diagnostic returned HTTP 503 for 78 of 249 hold attempts. A direct Turso reproduction returned `Database connections limit exceeded, try to reduce concurrency`. After batching, a 60-second target run stopped at about 55 seconds when the load generator dropped 114 iterations. The API returned HTTP 200 for all 5,417 searches and 3,070 holds it completed. Search p95 was 216 ms and hold p95 was 736 ms.
+
+A separate 45-second run completed 4,501 searches and 2,637 holds with no HTTP errors. The hold target for that run was 2,700.
+
+The final live run used a 20-second warm-up and ramp, followed by a 60-second measured interval at 100 searches and 60 holds per second. The measured interval completed 6,001 successful searches and 3,600 successful holds. Search p95 was 171 ms and hold p95 was 406 ms. Across both intervals, k6 recorded zero dropped iterations and zero HTTP failures. This demonstrates the workload after warm-up within the free-tier quotas. The earlier runs show that a sudden spike can still back up holds.
+
+The connection fix was deployed to the existing Vercel URL. A live race after deployment still returned one success and one conflict, a retry returned the original expiry, and a fresh search excluded the held number. The nine-million-record catalog was unchanged.
 
 ## Production verification
 
